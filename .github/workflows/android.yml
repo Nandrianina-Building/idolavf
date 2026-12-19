@@ -1,0 +1,99 @@
+name: Build Idôla APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # publier l'APK dans une Release lors d'un tag vX.Y.Z
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Gradle est fourni par l'action : pas besoin de commiter gradlew / gradle-wrapper.jar.
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Compiler l'APK (debug, installable directement)
+        id: build
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle assembleDebug --console=plain 2>&1 | tee build.log
+
+      # Affiche les erreurs en annotations (cliquables, avec fichier et ligne) + dans le résumé du job.
+      - name: Afficher les erreurs de compilation
+        if: failure() && steps.build.outcome == 'failure'
+        shell: bash
+        run: |
+          # Erreurs Kotlin : "e: file:///.../Fichier.kt:12:5 message"
+          grep -E '^e: ' build.log | sed -E 's#^e: file://([^:]+):([0-9]+):([0-9]+)[: ]+(.*)$#::error file=\1,line=\2,col=\3::\4#' \
+            | sed -E "s#$GITHUB_WORKSPACE/##" | sort -u | head -50
+          # Erreurs hors Kotlin (Gradle, ressources, manifeste, KSP...)
+          grep -E 'What went wrong' -A6 build.log | sed -E 's#^#::error::#' | head -30 || true
+          {
+            echo '### Erreurs de compilation'
+            echo '```'
+            grep -E '^e: |^w: .*error|What went wrong|Execution failed|Could not|error:|AAPT' -A4 build.log | head -200
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Idola-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      # Les tests ne bloquent pas la production de l'APK ; leurs échecs sont affichés ci-dessous.
+      - name: Tests unitaires et d'intégration réseau
+        id: tests
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle testDebugUnitTest --console=plain 2>&1 | tee test.log
+
+      - name: Afficher les échecs de tests
+        if: steps.tests.outcome == 'failure'
+        shell: bash
+        run: |
+          grep -E 'FAILED|AssertionError|Exception|^e: ' test.log | sed -E 's#^#::warning::#' | head -40
+          {
+            echo '### Tests en échec'
+            echo '```'
+            grep -E 'FAILED|AssertionError|Exception|^e: |What went wrong' -A3 test.log | head -150
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publier le rapport de tests
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: app/build/reports/tests/
+          if-no-files-found: ignore
+
+      - name: Publier l'APK dans une Release (tags vX.Y.Z)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/outputs/apk/debug/*.apk
